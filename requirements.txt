@@ -2,3 +2,4 @@ azure-ai-projects==2.12.1
 azure-identity==1.27.1
 openai==3.75.0
 python-dotenv==1.2.4
+pytest
