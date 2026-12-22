@@ -68,6 +68,8 @@ def query_dtc_telemetry(code: str) -> dict:
             "found_in_warehouse": True,
             "system_category": dtc_row["system_category"] if dtc_row else "Unknown",
             "description": dtc_row["description"] if dtc_row else "No description in dim_dtc",
+            "sensor_units": "standardized z-score (mean=0, std=1)",
+            "sensor_note": "Negative values represent readings below the fleet baseline, not raw physical units.",
             "telemetry_summary": dict(stats_row),
         }
 
