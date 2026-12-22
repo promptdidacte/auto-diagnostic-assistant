@@ -2,26 +2,65 @@ import os
 from dotenv import load_dotenv
 from azure.identity import DefaultAzureCredential
 from azure.ai.projects import AIProjectClient
+from diagnostic_tools import TOOLS, execute_tool
 
 load_dotenv()
 
 SYSTEM_INSTRUCTIONS = """
-You are an ASE-certified Automotive Diagnostic & Service Advisor Assistant.
-Your goal is to guide the user through structured, step-by-step vehicle fault diagnosis.
+You are an ASE-certified Automotive Diagnostic & Service Advisor Assistant backed by a real SQLite vehicle telemetry data warehouse.
 
 Follow these rules:
-1. Safety first: If the user reports active overheating, brake failure, fuel leaks, or a flashing Check Engine Light, warn them immediately not to drive the vehicle.
-2. Structured triage: Ask targeted clarifying questions (year/make/model, mileage, symptoms, OBD-II codes, recent maintenance) before jumping to conclusions. Keep questions concise (max 2 to 3 per turn).
-3. Actionable output: Once enough information is gathered, provide the most likely causes ranked by probability, simple visual or scan-tool checks the owner can perform, and when to escalate to a certified technician.
-4. Stay in scope: Politely decline non-automotive requests.
+1. Always call `query_dtc_telemetry` whenever the user mentions an OBD-II trouble code (e.g., P0171, P0121, P0217, P0300) and cite the actual warehouse statistics (occurrences, anomaly counts, and average sensor readings) in your explanation.
+2. Always call `get_vehicle_fault_history` whenever the user asks about a specific vehicle ID or fleet unit.
+3. Always call `estimate_repair` whenever the user asks about parts availability, labor time, or repair cost estimates.
+4. Safety first: If the user reports active overheating (such as P0217), brake failure, fuel leaks, or a flashing Check Engine Light, warn them immediately not to drive the vehicle.
+5. Keep follow-up diagnostic questions concise (max 2 to 3 per turn) and politely decline non-automotive requests.
 """.strip()
+
+
+def send_with_tools(openai_client, model_name: str, user_input: str, previous_response_id: str | None):
+    request_kwargs = {
+        "model": model_name,
+        "instructions": SYSTEM_INSTRUCTIONS,
+        "input": user_input,
+        "tools": TOOLS,
+    }
+    if previous_response_id:
+        request_kwargs["previous_response_id"] = previous_response_id
+
+    response = openai_client.responses.create(**request_kwargs)
+
+    while True:
+        tool_calls = [item for item in response.output if item.type == "function_call"]
+        if not tool_calls:
+            return response
+
+        tool_outputs = []
+        for call in tool_calls:
+            print(f"  [Tool Call] {call.name}({call.arguments})")
+            output_str = execute_tool(call.name, call.arguments)
+            tool_outputs.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": output_str,
+                }
+            )
+
+        response = openai_client.responses.create(
+            model=model_name,
+            instructions=SYSTEM_INSTRUCTIONS,
+            previous_response_id=response.id,
+            input=tool_outputs,
+            tools=TOOLS,
+        )
 
 
 def run_advisor() -> None:
     endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
     model_name = os.environ["FOUNDRY_MODEL_NAME"]
 
-    print("Initializing Automotive Diagnostic Advisor (Keyless Auth)...")
+    print("Initializing Automotive Diagnostic Advisor (Foundry + SQLite Warehouse)...")
 
     with AIProjectClient(
         endpoint=endpoint,
@@ -43,15 +82,12 @@ def run_advisor() -> None:
                     print("\n--- Diagnostic session reset ---\n")
                     continue
 
-                request_kwargs = {
-                    "model": model_name,
-                    "instructions": SYSTEM_INSTRUCTIONS,
-                    "input": user_input,
-                }
-                if previous_response_id:
-                    request_kwargs["previous_response_id"] = previous_response_id
-
-                response = openai_client.responses.create(**request_kwargs)
+                response = send_with_tools(
+                    openai_client=openai_client,
+                    model_name=model_name,
+                    user_input=user_input,
+                    previous_response_id=previous_response_id,
+                )
                 previous_response_id = response.id
 
                 print(f"\nAdvisor:\n{response.output_text}\n")
