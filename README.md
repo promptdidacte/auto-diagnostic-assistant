@@ -45,3 +45,5 @@ This repository and its accompanying telemetry warehouse are strictly for **non-
 
 ## Platform & SDK Credits
 - **Microsoft Foundry & Azure SDK for Python:** `gpt-5.2` deployment, `azure-ai-projects`, `azure-identity`, and the OpenAI Python SDK (`openai`) Responses API.
+
+> **Data Foundation:** Queries the SQLite telemetry star schema (`vehicle_telemetry_dw.db`) built in **[Automated-Vehicle-Fault-Diagnosis](https://github.com/promptdidacte/Automated-Vehicle-Fault-Diagnosis)**.
