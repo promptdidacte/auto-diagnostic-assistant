@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 from azure.core.exceptions import AzureError
 from azure.identity import DefaultAzureCredential
 from azure.ai.projects import AIProjectClient
-from openai import OpenAIError
+from openai import BadRequestError, OpenAIError
 from diagnostic_tools import TOOLS, execute_tool
 
 load_dotenv()
@@ -25,17 +25,29 @@ Follow these rules:
 """.strip()
 
 
+def is_content_filter_error(err: Exception) -> bool:
+    """Return True if an exception was triggered by Foundry guardrails or Prompt Shields."""
+    code = str(getattr(err, "code", "") or "").lower()
+    message = str(err).lower()
+    markers = ("content_filter", "jailbreak", "prompt_shield", "responsible")
+    return any(marker in code or marker in message for marker in markers)
+
+
 def log_turn_metrics(
     model_name: str,
-    response_id: str,
+    response_id: str | None,
     latency_ms: float,
     ttft_ms: float | None,
     tool_names: list[str],
     usage,
+    status: str = "completed",
+    error_code: str | None = None,
 ) -> None:
     record = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "model": model_name,
+        "status": status,
+        "error_code": error_code,
         "response_id": response_id,
         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
         "latency_ms": round(latency_ms, 1),
@@ -62,7 +74,7 @@ def _stream_single_turn(openai_client, request_kwargs: dict, start_time: float):
                 print("\nAdvisor:\n", end="", flush=True)
                 printed_header = True
             print(event.delta, end="", flush=True)
-        elif event.type == "response.completed":
+        elif event.type in {"response.completed", "response.incomplete"}:
             final_response = event.response
 
     if printed_header:
@@ -90,47 +102,81 @@ def send_with_tools(
     if previous_response_id:
         request_kwargs["previous_response_id"] = previous_response_id
 
-    response, ttft_ms = _stream_single_turn(openai_client, request_kwargs, start_time)
-    if ttft_ms is not None:
-        first_ttft_ms = ttft_ms
+    try:
+        response, ttft_ms = _stream_single_turn(openai_client, request_kwargs, start_time)
+        if ttft_ms is not None:
+            first_ttft_ms = ttft_ms
 
-    while True:
-        tool_calls = [item for item in response.output if item.type == "function_call"]
-        if not tool_calls:
+        while True:
+            if response is None or getattr(response, "status", None) == "incomplete":
+                latency_ms = (time.perf_counter() - start_time) * 1000
+                print("\n[Safety Guardrail] Response was truncated or blocked by Microsoft Foundry content safety policies.")
+                log_turn_metrics(
+                    model_name=model_name,
+                    response_id=getattr(response, "id", None),
+                    latency_ms=latency_ms,
+                    ttft_ms=first_ttft_ms,
+                    tool_names=tools_called,
+                    usage=getattr(response, "usage", None),
+                    status="content_filtered",
+                    error_code="incomplete_output_filter",
+                )
+                return None, latency_ms, first_ttft_ms
+
+            tool_calls = [item for item in response.output if item.type == "function_call"]
+            if not tool_calls:
+                latency_ms = (time.perf_counter() - start_time) * 1000
+                log_turn_metrics(
+                    model_name=model_name,
+                    response_id=response.id,
+                    latency_ms=latency_ms,
+                    ttft_ms=first_ttft_ms,
+                    tool_names=tools_called,
+                    usage=getattr(response, "usage", None),
+                    status="completed",
+                )
+                return response, latency_ms, first_ttft_ms
+
+            tool_outputs = []
+            for call in tool_calls:
+                tools_called.append(call.name)
+                print(f"  [Tool Call] {call.name}({call.arguments})")
+                output_str = execute_tool(call.name, call.arguments)
+                tool_outputs.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call.call_id,
+                        "output": output_str,
+                    }
+                )
+
+            follow_up_kwargs = {
+                "model": model_name,
+                "instructions": SYSTEM_INSTRUCTIONS,
+                "previous_response_id": response.id,
+                "input": tool_outputs,
+                "tools": TOOLS,
+            }
+            response, ttft_ms = _stream_single_turn(openai_client, follow_up_kwargs, start_time)
+            if first_ttft_ms is None and ttft_ms is not None:
+                first_ttft_ms = ttft_ms
+
+    except BadRequestError as err:
+        if is_content_filter_error(err):
             latency_ms = (time.perf_counter() - start_time) * 1000
+            print("\n[Safety Guardrail] This request was blocked by Microsoft Foundry Prompt Shields or content filters.")
             log_turn_metrics(
                 model_name=model_name,
-                response_id=response.id,
+                response_id=None,
                 latency_ms=latency_ms,
                 ttft_ms=first_ttft_ms,
                 tool_names=tools_called,
-                usage=getattr(response, "usage", None),
+                usage=None,
+                status="content_filtered",
+                error_code=getattr(err, "code", "content_filter"),
             )
-            return response, latency_ms, first_ttft_ms
-
-        tool_outputs = []
-        for call in tool_calls:
-            tools_called.append(call.name)
-            print(f"  [Tool Call] {call.name}({call.arguments})")
-            output_str = execute_tool(call.name, call.arguments)
-            tool_outputs.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": call.call_id,
-                    "output": output_str,
-                }
-            )
-
-        follow_up_kwargs = {
-            "model": model_name,
-            "instructions": SYSTEM_INSTRUCTIONS,
-            "previous_response_id": response.id,
-            "input": tool_outputs,
-            "tools": TOOLS,
-        }
-        response, ttft_ms = _stream_single_turn(openai_client, follow_up_kwargs, start_time)
-        if first_ttft_ms is None and ttft_ms is not None:
-            first_ttft_ms = ttft_ms
+            return None, latency_ms, first_ttft_ms
+        raise
 
 
 def run_advisor() -> None:
@@ -170,6 +216,10 @@ def run_advisor() -> None:
                             user_input=user_input,
                             previous_response_id=previous_response_id,
                         )
+                        if response is None:
+                            print(f"\n  [Metrics] Status: content_filtered | Total: {latency_ms:.0f} ms\n")
+                            continue
+
                         previous_response_id = response.id
                         usage = getattr(response, "usage", None)
                         total_tokens = getattr(usage, "total_tokens", "N/A")
